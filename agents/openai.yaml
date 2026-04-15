@@ -1,0 +1,4 @@
+interface:
+  display_name: "Outlook Self Reminder"
+  short_description: "Schedule Outlook reminder emails to yourself"
+  default_prompt: "Use $outlook-self-reminder to send me a reminder email to myself in Outlook now or at a specific time."

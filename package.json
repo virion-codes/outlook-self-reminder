@@ -1,0 +1,17 @@
+{
+  "name": "outlook-self-reminder",
+  "version": "1.0.0",
+  "description": "Outlook Web reminder email automation for self-sent scheduled emails.",
+  "main": "scripts/schedule_outlook_web_reminder.js",
+  "scripts": {
+    "schedule": "node scripts/schedule_outlook_web_reminder.js",
+    "remind": "./scripts/run_outlook_web_reminder.sh",
+    "test": "node scripts/schedule_outlook_web_reminder.js --help"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "playwright": "^1.59.1"
+  }
+}

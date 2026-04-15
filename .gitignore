@@ -1,0 +1,10 @@
+.env
+.auth/
+node_modules/
+.codex
+playwright-report/
+test-results/
+*.log
+*.tmp
+*.swp
+*.DS_Store
