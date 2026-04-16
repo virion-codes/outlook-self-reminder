@@ -328,6 +328,33 @@ async function fillFirst(locatorFactories, value, label) {
   throw new Error(`Unable to find input for ${label}`);
 }
 
+async function fillFirstAndCommit(locatorFactories, value, label, page) {
+  for (const factory of locatorFactories) {
+    const locator = factory();
+    const count = await locator.count().catch(() => 0);
+    if (!count) {
+      continue;
+    }
+
+    const target = locator.first();
+    if (!(await target.isVisible().catch(() => false))) {
+      continue;
+    }
+
+    try {
+      await target.click();
+      await target.fill(value);
+      await page.keyboard.press("Tab").catch(() => {});
+      await page.waitForTimeout(150);
+      return;
+    } catch {
+      // Try the next locator.
+    }
+  }
+
+  throw new Error(`Unable to find input for ${label}`);
+}
+
 async function fillOrTypeFirst(locatorFactories, value, label, page) {
   for (const factory of locatorFactories) {
     const locator = factory();
@@ -630,9 +657,16 @@ async function captureScheduleDiagnostics(page, reason) {
 }
 
 async function openScheduleSend(page) {
-  const directSchedule = page.getByRole("button", { name: /schedule send/i });
-  if (await directSchedule.count().catch(() => 0)) {
-    await directSchedule.first().click();
+  const directSchedule = await waitForAnyVisible(
+    [
+      () => page.getByRole("button", { name: /schedule send/i }),
+      () => page.getByRole("menuitem", { name: /schedule send/i }),
+      () => page.locator('[aria-label*="Schedule send"]'),
+    ],
+    1500
+  );
+  if (directSchedule) {
+    await directSchedule.click();
     return;
   }
 
@@ -678,6 +712,15 @@ async function sendNow(page) {
 }
 
 async function setCustomSchedule(page, opts) {
+  const scheduleDialog = () =>
+    page
+      .locator('[role="dialog"], [aria-modal="true"]')
+      .filter({
+        has: page.locator(
+          'input[type="date"], input[type="time"], input[aria-label*="Date"], input[aria-label*="Time"]'
+        ),
+      });
+
   const customChoice = [
     () => page.getByRole("button", { name: /custom time|customized time|pick a date/i }),
     () => page.getByRole("link", { name: /custom time|customized time/i }),
@@ -693,12 +736,18 @@ async function setCustomSchedule(page, opts) {
   const parts = formatScheduleParts(opts.sendAt, opts.timezone);
 
   const dateInputs = [
+    () => scheduleDialog().locator('input[type="date"]'),
+    () => scheduleDialog().getByRole("textbox", { name: /date/i }),
+    () => scheduleDialog().locator('input[aria-label*="Date"]'),
     () => page.locator('input[type="date"]'),
     () => page.getByRole("textbox", { name: /date/i }),
     () => page.locator('input[aria-label*="Date"]'),
   ];
 
   const timeInputs = [
+    () => scheduleDialog().locator('input[type="time"]'),
+    () => scheduleDialog().getByRole("textbox", { name: /time/i }),
+    () => scheduleDialog().locator('input[aria-label*="Time"]'),
     () => page.locator('input[type="time"]'),
     () => page.getByRole("textbox", { name: /time/i }),
     () => page.locator('input[aria-label*="Time"]'),
@@ -707,7 +756,7 @@ async function setCustomSchedule(page, opts) {
   let dateSet = false;
   for (const value of [parts.isoDate, parts.usDate]) {
     try {
-      await fillFirst(dateInputs, value, "scheduled date");
+      await fillFirstAndCommit(dateInputs, value, "scheduled date", page);
       dateSet = true;
       break;
     } catch {
@@ -721,7 +770,7 @@ async function setCustomSchedule(page, opts) {
   let timeSet = false;
   for (const value of [parts.time24, parts.time12]) {
     try {
-      await fillFirst(timeInputs, value, "scheduled time");
+      await fillFirstAndCommit(timeInputs, value, "scheduled time", page);
       timeSet = true;
       break;
     } catch {
@@ -734,8 +783,11 @@ async function setCustomSchedule(page, opts) {
 
   await clickFirst(
     [
-      () => page.getByRole("button", { name: /^send$/i }),
-      () => page.getByRole("button", { name: /schedule send|send now/i }),
+      () => scheduleDialog().getByRole("button", { name: /^send$/i }),
+      () => scheduleDialog().getByRole("button", { name: /schedule send/i }),
+      () => scheduleDialog().getByRole("button", { name: /^ok$/i }),
+      () => scheduleDialog().locator('button[type="submit"]'),
+      () => page.getByRole("button", { name: /schedule send/i }),
       () => page.locator('button[type="submit"]'),
     ],
     "Schedule send confirm button"
@@ -748,27 +800,39 @@ async function confirmScheduled(page, timeoutMs) {
     page.locator('text=/will be sent/i'),
     page.locator('text=/message remains in the drafts folder/i'),
   ];
+  const sentCandidates = [
+    page.locator('text=/^message sent$/i'),
+    page.locator('text=/message sent\\.?/i'),
+    page.locator('text=/sent\\.?( your message)?/i'),
+    page.getByRole("button", { name: /undo/i }),
+  ];
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     for (const locator of confirmationCandidates) {
       try {
         if (await locator.first().isVisible({ timeout: 500 })) {
-          return true;
+          return "scheduled";
         }
       } catch {
         // Keep checking.
       }
     }
 
-    if (!(await isComposeStillOpen(page))) {
-      return true;
+    for (const locator of sentCandidates) {
+      try {
+        if (await locator.first().isVisible({ timeout: 500 })) {
+          return "sent";
+        }
+      } catch {
+        // Keep checking.
+      }
     }
 
     await page.waitForTimeout(250);
   }
 
-  return false;
+  return "unverified";
 }
 
 async function isComposeStillOpen(page) {
@@ -879,6 +943,7 @@ async function main() {
   page.setDefaultTimeout(opts.timeoutMs);
 
   let delivered = false;
+  let scheduleOutcome = "unverified";
   try {
     await openComposePage(page, opts);
     const loggedIn = await completeMicrosoftLogin(page, opts);
@@ -898,7 +963,8 @@ async function main() {
     } else {
       await openScheduleSend(page);
       await setCustomSchedule(page, opts);
-      delivered = await confirmScheduled(page, 10000);
+      scheduleOutcome = await confirmScheduled(page, 10000);
+      delivered = scheduleOutcome === "scheduled";
     }
 
     if (delivered) {
@@ -919,6 +985,14 @@ async function main() {
         )
       );
     } else {
+      if (!opts.sendNow && opts.deliveryMode === "schedule") {
+        await captureScheduleDiagnostics(
+          page,
+          scheduleOutcome === "sent"
+            ? "Outlook appears to have sent the message immediately instead of scheduling it."
+            : "Outlook Web did not expose a recognizable scheduling confirmation."
+        ).catch(() => {});
+      }
       console.log(
         JSON.stringify(
           {
@@ -926,6 +1000,8 @@ async function main() {
             reason:
               opts.sendNow || opts.deliveryMode === "local-timer"
                 ? "Outlook Web did not expose a recognizable send confirmation after clicking Send."
+                : scheduleOutcome === "sent"
+                ? "Outlook appears to have sent the message immediately instead of confirming Schedule send."
                 : "Outlook Web did not expose a recognizable scheduling confirmation. Review selectors or tenant-specific UI.",
             to: opts.to,
             subject: opts.subject,
