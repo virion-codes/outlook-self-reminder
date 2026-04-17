@@ -2,7 +2,7 @@
 
 Send reminder emails to your own Outlook inbox through Outlook Web automation.
 
-This project is packaged as a Codex skill and also works as a small standalone Playwright utility. For future reminders, it uses Outlook Web's `Schedule send` flow by default so the reminder remains scheduled even after the local process exits.
+This project is packaged as a Codex skill and also works as a small standalone Playwright utility. For future reminders, it defaults to a manual handoff flow so Outlook opens with the reminder draft and schedule UI ready for the final click.
 
 ## What It Does
 
@@ -48,7 +48,7 @@ Then set the values you want in `.env`:
 
 Recommended defaults:
 
-- Leave `OUTLOOK_DELIVERY_MODE=schedule`
+- Leave `OUTLOOK_DELIVERY_MODE=manual-handoff`
 - Leave `OUTLOOK_SESSION_FILE=.auth/outlook-storage-state.json`
 - Set `OUTLOOK_TIMEZONE` to your local timezone
 
@@ -81,11 +81,13 @@ node scripts/schedule_outlook_web_reminder.js --help
 
 The script prints JSON with one of these statuses:
 
+- `ready`
 - `scheduled`
 - `sent`
 - `unverified`
 
 Treat `unverified` as a failure to confirm the reminder in Outlook Web.
+Treat `ready` as a successful manual-handoff preparation state where the user only needs to complete the final `Schedule send` click in Outlook Web.
 
 ## Session Reuse
 
@@ -115,6 +117,7 @@ When used from Codex, the normal command path is:
 - Outlook Web UI labels can vary by tenant and Microsoft rollout
 - MFA, CAPTCHA, or conditional access can block automation
 - Browser-launch permissions may still be controlled by the host environment, not this repo
+- Manual handoff is the most reliable mode for near-term reminders in Outlook Web
 - Some tenants may require the `local-timer` fallback when `Schedule send` UI automation is not available
 
 ## Publish Checklist

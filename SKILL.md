@@ -9,7 +9,7 @@ description: Schedule reminder emails to the user's own inbox through Outlook We
 
 Use this skill to send an email reminder to the user's own inbox through Outlook Web.
 
-This skill uses a Playwright script in `scripts/schedule_outlook_web_reminder.js`. By default it uses Outlook Web's `Schedule send` flow so the reminder stays scheduled in Outlook even if the local program exits. It also supports a local-timer fallback mode for tenants where Outlook's scheduling UI is unavailable.
+This skill uses a Playwright script in `scripts/schedule_outlook_web_reminder.js`. By default it uses a manual handoff flow: it opens Outlook Web in a visible browser, fills the draft, opens the scheduling UI, and leaves the final click to the user. It also supports fully automated `schedule` mode and a `local-timer` fallback mode.
 
 The script is optimized for fast turnaround: it opens the compose deeplink directly, reuses the saved session when possible, skips mailbox preflight checks, and uses short polling loops instead of long defensive waits.
 
@@ -40,7 +40,7 @@ When the user gives a relative time such as `tomorrow at 9`, restate it as an ab
 6. Report `scheduled` or `sent` only if the script returns a confirmed result.
 7. If the script returns `unverified` or fails, explain the blocker plainly and include the subject, body, and intended send time.
 
-For future reminders, the goal is to return to the user as soon as Outlook confirms the reminder is scheduled. Do not use `local-timer` unless Outlook scheduling fails.
+For future reminders, prefer the manual handoff flow so the user only needs to finish the final schedule click in Outlook. Do not use `local-timer` unless Outlook scheduling fails and the user explicitly wants the local wait behavior.
 
 ## Script
 
@@ -72,19 +72,20 @@ cd /home/smj825/.codex/skills/outlook-self-reminder
   --send-now true
 ```
 
-`schedule` is the default delivery mode. In `local-timer` mode the script intentionally waits until the requested send time before clicking `Send`.
+`manual-handoff` is the default delivery mode. In `schedule` mode the script tries to complete Outlook's scheduling flow automatically. In `local-timer` mode it intentionally waits until the requested send time before clicking `Send`.
 
 For the fastest user experience:
 
 - Use the wrapper command directly.
 - Let the active timezone fill in by default unless the user specifies a different one.
-- Use Outlook `Schedule send` for future reminders so the command can finish immediately after scheduling.
+- Use `manual-handoff` for future reminders so Outlook opens ready for the user's final scheduling click.
 - Use `--send-now true` only for immediate sends.
 
 Optional flags:
 
 - `--delivery-mode 'local-timer'`
 - `--delivery-mode 'schedule'`
+- `--delivery-mode 'manual-handoff'`
 - `--send-now true`
 - `--prepare-ms 15000`
 - `--subject 'Reminder: expense report'`
@@ -127,8 +128,11 @@ If Microsoft prompts for MFA, CAPTCHA, conditional access, or another challenge 
 
 - Never invent the send time, recipient, or credentials.
 - When the user says `now`, `right now`, `send it now`, or similar, use `--send-now true`.
-- For future reminders, use Outlook `Schedule send` by default. Use `local-timer` only when Outlook's scheduling UI cannot be automated reliably.
+- For future reminders, use `manual-handoff` by default.
+- Use `schedule` only when you specifically want the script to try the full Outlook scheduling flow automatically.
+- Use `local-timer` only when Outlook's scheduling UI cannot be automated reliably and the user accepts the local wait.
 - Never claim the reminder was scheduled unless the script returns a confirmed `scheduled` status.
+- Report `ready` when the draft is open and the user only needs to complete the final schedule action in Outlook.
 - Treat `unverified` as a failure to confirm scheduling, not as success.
 - Keep the message concise unless the user asks for more detail.
 - Default the recipient to the user's own Outlook address.
@@ -157,9 +161,11 @@ When you have enough information to run the script, restate the plan briefly, ru
 
 **Status**
 
-[scheduled, unverified, or failed]
+[ready, scheduled, unverified, or failed]
 
-If the status is not `scheduled`, include one short sentence explaining why Outlook Web automation did not confirm the reminder.
+If the status is `ready`, tell the user the Outlook window is open and they only need to complete the final schedule click.
+
+If the status is not `scheduled` or `ready`, include one short sentence explaining why Outlook Web automation did not confirm the reminder.
 
 ## Failure Modes
 

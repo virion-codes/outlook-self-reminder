@@ -4,6 +4,7 @@ node_modules/
 .codex
 playwright-report/
 test-results/
+output/
 *.log
 *.tmp
 *.swp

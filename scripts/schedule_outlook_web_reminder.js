@@ -41,7 +41,7 @@ Optional:
   --subject 'Reminder: submit expense report'
   --timezone America/Denver
   --send-now true
-  --delivery-mode local-timer|schedule
+  --delivery-mode local-timer|schedule|manual-handoff
   --prepare-ms 15000
   --session-file /path/to/outlook-state.json
   --headless true|false
@@ -91,7 +91,7 @@ function resolveOptions(args) {
     Intl.DateTimeFormat().resolvedOptions().timeZone ||
     "UTC";
   const deliveryMode =
-    args["delivery-mode"] || process.env.OUTLOOK_DELIVERY_MODE || "schedule";
+    args["delivery-mode"] || process.env.OUTLOOK_DELIVERY_MODE || "manual-handoff";
   const prepareMs = parseNumber(args["prepare-ms"] ?? process.env.OUTLOOK_PREPARE_MS, 15000);
   const sessionFile =
     resolvePathFromRoot(
@@ -99,8 +99,8 @@ function resolveOptions(args) {
         process.env.OUTLOOK_SESSION_FILE ||
         path.join(".auth", "outlook-storage-state.json")
     );
-  const headless = parseBoolean(args.headless ?? process.env.OUTLOOK_HEADLESS, true);
-  const keepOpen = parseBoolean(args["keep-open"] ?? process.env.OUTLOOK_KEEP_OPEN, false);
+  const requestedHeadless = parseBoolean(args.headless ?? process.env.OUTLOOK_HEADLESS, true);
+  const requestedKeepOpen = parseBoolean(args["keep-open"] ?? process.env.OUTLOOK_KEEP_OPEN, false);
   const timeoutMs = parseNumber(args["timeout-ms"] ?? process.env.OUTLOOK_TIMEOUT_MS, 30000);
   const hasStoredSession = hasUsableSessionFile(sessionFile);
 
@@ -131,15 +131,17 @@ function resolveOptions(args) {
     );
   }
 
-  if (!["local-timer", "schedule"].includes(deliveryMode)) {
+  if (!["local-timer", "schedule", "manual-handoff"].includes(deliveryMode)) {
     throw new Error(
-      `Invalid --delivery-mode value "${deliveryMode}". Use "local-timer" or "schedule".`
+      `Invalid --delivery-mode value "${deliveryMode}". Use "local-timer", "schedule", or "manual-handoff".`
     );
   }
 
   if (!sendNow && sendAt.getTime() <= Date.now()) {
     throw new Error(`The requested send time "${sendAtRaw}" is in the past.`);
   }
+
+  const manualHandoff = !sendNow && deliveryMode === "manual-handoff";
 
   return {
     email,
@@ -152,11 +154,12 @@ function resolveOptions(args) {
     sendAtRaw,
     sendNow,
     deliveryMode,
+    manualHandoff,
     prepareMs,
     sessionFile,
     hasStoredSession,
-    headless,
-    keepOpen,
+    headless: manualHandoff ? false : requestedHeadless,
+    keepOpen: manualHandoff ? true : requestedKeepOpen,
     timeoutMs,
   };
 }
@@ -270,7 +273,18 @@ function formatScheduleParts(sendAt, timezone) {
   const time24 = `${hour24}:${minute}`;
   const time12 = `${timeMap.hour}:${minute} ${ampm}`.trim();
 
-  return { isoDate, usDate, time24, time12 };
+  const longDateParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }).formatToParts(sendAt);
+  const longDateMap = Object.fromEntries(
+    longDateParts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value])
+  );
+  const calendarAriaDate = `${longDateMap.day}, ${longDateMap.month}, ${longDateMap.year}`;
+
+  return { isoDate, usDate, time24, time12, calendarAriaDate };
 }
 
 async function clickFirst(locatorFactories, label) {
@@ -307,6 +321,26 @@ async function waitForAnyVisible(locatorFactories, timeoutMs, pollMs = 200) {
     }
 
     await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+
+  return null;
+}
+
+async function findFirstVisible(locatorFactories) {
+  for (const factory of locatorFactories) {
+    const locator = factory();
+    const count = await locator.count().catch(() => 0);
+    if (!count) {
+      continue;
+    }
+
+    const limit = Math.min(count, 3);
+    for (let i = 0; i < limit; i += 1) {
+      const target = locator.nth(i);
+      if (await target.isVisible().catch(() => false)) {
+        return target;
+      }
+    }
   }
 
   return null;
@@ -353,6 +387,143 @@ async function fillFirstAndCommit(locatorFactories, value, label, page) {
   }
 
   throw new Error(`Unable to find input for ${label}`);
+}
+
+async function readFieldValue(target) {
+  try {
+    return await target.inputValue();
+  } catch {
+    // Not a native input.
+  }
+
+  const value =
+    (await target.getAttribute("value").catch(() => null)) ??
+    (await target.textContent().catch(() => null)) ??
+    "";
+  return value.trim();
+}
+
+function normalizeUsDate(value) {
+  const match = String(value).trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!match) {
+    return String(value).trim();
+  }
+  const [, month, day, year] = match;
+  return `${Number(month)}/${Number(day)}/${year}`;
+}
+
+async function clearEditableField(target, page) {
+  await target.click().catch(() => {});
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A").catch(() => {});
+  await page.keyboard.press("Backspace").catch(() => {});
+}
+
+async function trySetFieldValue(target, value, page) {
+  await target.click();
+
+  try {
+    await target.fill(value);
+  } catch {
+    await clearEditableField(target, page);
+    await page.keyboard.type(value);
+  }
+
+  await page.keyboard.press("Enter").catch(() => {});
+  await page.keyboard.press("Tab").catch(() => {});
+  await page.waitForTimeout(250);
+
+  const actual = await readFieldValue(target);
+  return actual.toLowerCase().includes(String(value).trim().toLowerCase());
+}
+
+async function setFirstMatchingField(locatorFactories, values, label, page) {
+  for (const factory of locatorFactories) {
+    const locator = factory();
+    const count = await locator.count().catch(() => 0);
+    if (!count) {
+      continue;
+    }
+
+    const limit = Math.min(count, 3);
+    for (let index = 0; index < limit; index += 1) {
+      const target = locator.nth(index);
+      if (!(await target.isVisible().catch(() => false))) {
+        continue;
+      }
+
+      for (const value of values) {
+        try {
+          if (await trySetFieldValue(target, value, page)) {
+            return;
+          }
+        } catch {
+          // Try the next candidate.
+        }
+      }
+    }
+  }
+
+  throw new Error(`Unable to set the Outlook Web ${label}`);
+}
+
+async function setScheduleDateFromCalendar(scheduleDialog, value, calendarAriaDate) {
+  const dateInput = await findFirstVisible([
+    () => scheduleDialog().locator('input[id^="datePicker-input"]'),
+    () => scheduleDialog().locator('input[aria-haspopup="dialog"][role="combobox"]'),
+    () => scheduleDialog().locator('input[role="combobox"][aria-haspopup="dialog"]'),
+    () => scheduleDialog().getByLabel(/select a date/i),
+  ]);
+
+  if (!dateInput) {
+    throw new Error("Unable to find the Outlook Web custom date input");
+  }
+
+  const currentValue = normalizeUsDate(await readFieldValue(dateInput));
+  if (currentValue === normalizeUsDate(value)) {
+    return;
+  }
+
+  const dayButton = scheduleDialog().locator(`button[aria-label="${calendarAriaDate}"]`).first();
+  if (!(await dayButton.isVisible().catch(() => false))) {
+    throw new Error(`Unable to find calendar day button for ${calendarAriaDate}`);
+  }
+
+  await dayButton.click();
+
+  const updatedValue = normalizeUsDate(await readFieldValue(dateInput));
+  if (updatedValue !== normalizeUsDate(value)) {
+    throw new Error(`Unable to set the Outlook Web scheduled date`);
+  }
+}
+
+async function setScheduleTimeDirect(scheduleDialog, values, page) {
+  const timeInput = await findFirstVisible([
+    () => scheduleDialog().locator('.fui-TimePicker input[role="combobox"]'),
+    () => scheduleDialog().locator('.fui-TimePicker input'),
+    () => scheduleDialog().getByLabel(/select a time/i),
+  ]);
+
+  if (!timeInput) {
+    throw new Error("Unable to find the Outlook Web custom time input");
+  }
+
+  for (const value of values) {
+    try {
+      await timeInput.click();
+      await timeInput.fill(value);
+      await page.keyboard.press("Enter").catch(() => {});
+      await page.keyboard.press("Tab").catch(() => {});
+      await page.waitForTimeout(250);
+      const actual = (await readFieldValue(timeInput)).toLowerCase();
+      if (actual.includes(String(value).trim().toLowerCase())) {
+        return;
+      }
+    } catch {
+      // Try the alternate time format.
+    }
+  }
+
+  throw new Error("Unable to set the Outlook Web scheduled time");
 }
 
 async function fillOrTypeFirst(locatorFactories, value, label, page) {
@@ -553,19 +724,23 @@ async function openComposePage(page, opts) {
 }
 
 async function composeEmail(page, opts) {
+  const toFieldLocators = [
+    () => page.getByRole("combobox", { name: /^to$/i }),
+    () => page.getByRole("textbox", { name: /^to$/i }),
+    () => page.locator('[aria-label^="To"]').filter({ has: page.locator('[contenteditable="true"]') }),
+    () => page.locator('[role="combobox"][aria-label*="To"]'),
+    () => page.locator('[role="textbox"][aria-label*="To"]'),
+    () => page.locator('input[aria-label^="To"]'),
+    () => page.locator('div[aria-label^="To"] input'),
+    () => page.locator('div[contenteditable="true"][aria-label*="To"]'),
+    () => page.locator('[aria-label*="Add recipients"]'),
+  ];
+
+  await waitForAnyVisible(toFieldLocators, 10000);
+
   try {
     await fillOrTypeFirst(
-      [
-        () => page.getByRole("combobox", { name: /^to$/i }),
-        () => page.getByRole("textbox", { name: /^to$/i }),
-        () => page.locator('[aria-label^="To"]').filter({ has: page.locator('[contenteditable="true"]') }),
-        () => page.locator('[role="combobox"][aria-label*="To"]'),
-        () => page.locator('[role="textbox"][aria-label*="To"]'),
-        () => page.locator('input[aria-label^="To"]'),
-        () => page.locator('div[aria-label^="To"] input'),
-        () => page.locator('div[contenteditable="true"][aria-label*="To"]'),
-        () => page.locator('[aria-label*="Add recipients"]'),
-      ],
+      toFieldLocators,
       opts.to,
       "To field",
       page
@@ -621,6 +796,9 @@ async function captureScheduleDiagnostics(page, reason) {
     title: await page.title().catch(() => ""),
     buttons: [],
     menuitems: [],
+    structuralMatches: [],
+    screenshotPath: null,
+    htmlPath: null,
   };
 
   const buttonLocators = [
@@ -651,6 +829,43 @@ async function captureScheduleDiagnostics(page, reason) {
     if (text) {
       diagnostics.menuitems.push(text);
     }
+  }
+
+  const structureLocators = [
+    { label: "dialogs", locator: page.locator('[role="dialog"], [aria-modal="true"]') },
+    { label: "menus", locator: page.locator('[role="menu"]') },
+    { label: "listboxes", locator: page.locator('[role="listbox"]') },
+    { label: "options", locator: page.locator('[role="option"]') },
+    { label: "comboboxInputs", locator: page.locator('input[role="combobox"]') },
+    { label: "dateInputs", locator: page.locator('input[type="date"], input[aria-label*="Date"]') },
+    { label: "timeInputs", locator: page.locator('input[type="time"], input[aria-label*="Time"]') },
+    { label: "textboxes", locator: page.locator('[role="textbox"]') },
+    { label: "contenteditables", locator: page.locator('[contenteditable="true"]') },
+  ];
+
+  for (const { label, locator } of structureLocators) {
+    const count = Math.min(await locator.count().catch(() => 0), 5);
+    for (let i = 0; i < count; i += 1) {
+      const candidate = locator.nth(i);
+      const visible = await candidate.isVisible().catch(() => false);
+      const text = ((await candidate.innerText().catch(() => "")) || "").trim().slice(0, 300);
+      const html = ((await candidate.evaluate((el) => el.outerHTML).catch(() => "")) || "").slice(0, 800);
+      diagnostics.structuralMatches.push({ label, visible, text, html });
+    }
+  }
+
+  try {
+    const outputDir = path.join(ROOT_DIR, "output", "playwright");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const screenshotPath = path.join(outputDir, `outlook-schedule-debug-${stamp}.png`);
+    const htmlPath = path.join(outputDir, `outlook-schedule-debug-${stamp}.html`);
+    await page.screenshot({ path: screenshotPath, fullPage: true }).catch(() => {});
+    fs.writeFileSync(htmlPath, await page.content().catch(() => ""), "utf8");
+    diagnostics.screenshotPath = screenshotPath;
+    diagnostics.htmlPath = htmlPath;
+  } catch {
+    // Best-effort diagnostics only.
   }
 
   console.error(JSON.stringify(diagnostics, null, 2));
@@ -711,87 +926,132 @@ async function sendNow(page) {
   );
 }
 
-async function setCustomSchedule(page, opts) {
-  const scheduleDialog = () =>
+async function waitForManualHandoff(page, browser, timeoutMs = 900000) {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (page.isClosed()) {
+      return;
+    }
+
+    if (typeof browser.isConnected === "function" && !browser.isConnected()) {
+      return;
+    }
+
+    await page.waitForTimeout(500).catch(() => null);
+  }
+}
+
+async function setCustomSchedule(page, opts, options = {}) {
+  const confirm = options.confirm !== false;
+  const dialogByTitle = (pattern) =>
     page
       .locator('[role="dialog"], [aria-modal="true"]')
-      .filter({
-        has: page.locator(
-          'input[type="date"], input[type="time"], input[aria-label*="Date"], input[aria-label*="Time"]'
-        ),
-      });
+      .filter({ has: page.getByText(pattern) })
+      .last();
+  let scheduleDialog = () => page.locator('[role="dialog"], [aria-modal="true"]').last();
 
   const customChoice = [
-    () => page.getByRole("button", { name: /custom time|customized time|pick a date/i }),
-    () => page.getByRole("link", { name: /custom time|customized time/i }),
-    () => page.locator('text=/custom time|customized time/i'),
+    () => scheduleDialog().locator('button:has-text("Custom time")'),
+    () => scheduleDialog().getByRole("button", { name: /custom time|customized time|pick a date/i }),
+    () => scheduleDialog().getByRole("menuitem", { name: /custom time|customized time|pick a date/i }),
+    () => scheduleDialog().getByRole("option", { name: /custom time|customized time|pick a date/i }),
+    () => scheduleDialog().getByRole("link", { name: /custom time|customized time/i }),
+    () => scheduleDialog().locator('[role="menuitem"]:has-text("Custom time")'),
+    () => scheduleDialog().locator('[role="option"]:has-text("Custom time")'),
+    () => scheduleDialog().locator('[data-automationid*="custom" i]'),
+    () => scheduleDialog().locator('text=/custom time|customized time/i'),
   ];
 
-  try {
-    await clickFirst(customChoice, "Custom time");
-  } catch {
-    // Some tenants land directly on editable date and time inputs.
+  let customChoiceTarget = await findFirstVisible(customChoice);
+  if (!customChoiceTarget) {
+    customChoiceTarget = await findFirstVisible([
+      () => page.getByRole("button", { name: /custom time|customized time|pick a date/i }),
+      () => page.locator('button:has-text("Custom time")'),
+      () => page.locator('text=/^Custom time$/i'),
+    ]);
+  }
+
+  if (customChoiceTarget) {
+    const transitionTargets = [
+      () => dialogByTitle(/^Set custom date and time$/i),
+      () => dialogByTitle(/^Set custom date and time$/i).getByLabel(/select a date|date/i),
+      () => dialogByTitle(/^Set custom date and time$/i).getByLabel(/select a time|time/i),
+    ];
+
+    let transitioned = null;
+    for (let attempt = 0; attempt < 2 && !transitioned; attempt += 1) {
+      try {
+        await customChoiceTarget.click({ timeout: 5000 });
+      } catch {
+        await customChoiceTarget.evaluate((el) => el.click()).catch(() => {});
+        await customChoiceTarget.press("Enter").catch(() => {});
+      }
+
+      transitioned = await waitForAnyVisible(transitionTargets, 5000);
+    }
+
+    if (!transitioned) {
+      await captureScheduleDiagnostics(page, "Custom time click did not expose editable schedule fields").catch(
+        () => {}
+      );
+      throw new Error("Outlook Web did not open the custom schedule editor after clicking Custom time");
+    }
+
+    scheduleDialog = () => page.locator('[role="dialog"], [aria-modal="true"]').last();
+  }
+
+  const customDialogVisible = await dialogByTitle(/^Set custom date and time$/i)
+    .isVisible()
+    .catch(() => false);
+  if (!customDialogVisible && (await dialogByTitle(/^Schedule send$/i).isVisible().catch(() => false))) {
+    await captureScheduleDiagnostics(page, "Custom time button was not reachable from the initial schedule dialog").catch(
+      () => {}
+    );
+    throw new Error("Outlook Web did not transition from Schedule send to the custom date/time dialog");
   }
 
   const parts = formatScheduleParts(opts.sendAt, opts.timezone);
+  const activeDialog = scheduleDialog();
 
-  const dateInputs = [
-    () => scheduleDialog().locator('input[type="date"]'),
-    () => scheduleDialog().getByRole("textbox", { name: /date/i }),
-    () => scheduleDialog().locator('input[aria-label*="Date"]'),
-    () => page.locator('input[type="date"]'),
-    () => page.getByRole("textbox", { name: /date/i }),
-    () => page.locator('input[aria-label*="Date"]'),
-  ];
-
-  const timeInputs = [
-    () => scheduleDialog().locator('input[type="time"]'),
-    () => scheduleDialog().getByRole("textbox", { name: /time/i }),
-    () => scheduleDialog().locator('input[aria-label*="Time"]'),
-    () => page.locator('input[type="time"]'),
-    () => page.getByRole("textbox", { name: /time/i }),
-    () => page.locator('input[aria-label*="Time"]'),
-  ];
-
-  let dateSet = false;
-  for (const value of [parts.isoDate, parts.usDate]) {
-    try {
-      await fillFirstAndCommit(dateInputs, value, "scheduled date", page);
-      dateSet = true;
-      break;
-    } catch {
-      // Try the alternate format.
-    }
-  }
-  if (!dateSet) {
-    throw new Error("Unable to set the Outlook Web scheduled date");
-  }
-
-  let timeSet = false;
-  for (const value of [parts.time24, parts.time12]) {
-    try {
-      await fillFirstAndCommit(timeInputs, value, "scheduled time", page);
-      timeSet = true;
-      break;
-    } catch {
-      // Try the alternate format.
-    }
-  }
-  if (!timeSet) {
-    throw new Error("Unable to set the Outlook Web scheduled time");
-  }
-
-  await clickFirst(
+  const ready = await waitForAnyVisible(
     [
-      () => scheduleDialog().getByRole("button", { name: /^send$/i }),
-      () => scheduleDialog().getByRole("button", { name: /schedule send/i }),
-      () => scheduleDialog().getByRole("button", { name: /^ok$/i }),
-      () => scheduleDialog().locator('button[type="submit"]'),
-      () => page.getByRole("button", { name: /schedule send/i }),
-      () => page.locator('button[type="submit"]'),
+      () => activeDialog.locator('input[id^="datePicker-input"]'),
+      () => activeDialog.locator('.fui-TimePicker input[role="combobox"]'),
+      () => activeDialog.getByText(/^Select a date$/i),
+      () => activeDialog.getByText(/^Select a time$/i),
     ],
-    "Schedule send confirm button"
+    10000
   );
+
+  if (!ready) {
+    await captureScheduleDiagnostics(page, "Custom date/time dialog appeared but its fields did not become ready").catch(
+      () => {}
+    );
+    throw new Error("Outlook Web custom schedule dialog did not become ready");
+  }
+
+  try {
+    await setScheduleDateFromCalendar(() => activeDialog, parts.usDate, parts.calendarAriaDate);
+    await setScheduleTimeDirect(() => activeDialog, [parts.time24, parts.time12], page);
+  } catch (error) {
+    await captureScheduleDiagnostics(page, error.message).catch(() => {});
+    throw error;
+  }
+
+  if (confirm) {
+    await clickFirst(
+      [
+        () => activeDialog.getByRole("button", { name: /^send$/i }),
+        () => activeDialog.getByRole("button", { name: /schedule send/i }),
+        () => activeDialog.getByRole("button", { name: /^ok$/i }),
+        () => activeDialog.locator('button[type="submit"]'),
+        () => page.getByRole("button", { name: /schedule send/i }),
+        () => page.locator('button[type="submit"]'),
+      ],
+      "Schedule send confirm button"
+    );
+  }
 }
 
 async function confirmScheduled(page, timeoutMs) {
@@ -944,9 +1204,11 @@ async function main() {
 
   let delivered = false;
   let scheduleOutcome = "unverified";
+  let loggedIn = false;
+  let failure = null;
   try {
     await openComposePage(page, opts);
-    const loggedIn = await completeMicrosoftLogin(page, opts);
+    loggedIn = await completeMicrosoftLogin(page, opts);
     if (loggedIn) {
       await openComposePage(page, opts);
     }
@@ -960,6 +1222,25 @@ async function main() {
       await waitUntil(opts.sendAt);
       await sendNow(page);
       delivered = await confirmSent(page, 10000);
+    } else if (opts.manualHandoff) {
+      await openScheduleSend(page);
+      await setCustomSchedule(page, opts, { confirm: false });
+      console.log(
+        JSON.stringify(
+          {
+            status: "ready",
+            to: opts.to,
+            subject: opts.subject,
+            sendAt: opts.sendAtRaw,
+            timezone: opts.timezone,
+            action: "Review the prefilled date and time, then click Schedule send in the open Outlook window.",
+          },
+          null,
+          2
+        )
+      );
+      await waitForManualHandoff(page, browser);
+      return;
     } else {
       await openScheduleSend(page);
       await setCustomSchedule(page, opts);
@@ -971,7 +1252,10 @@ async function main() {
       console.log(
         JSON.stringify(
           {
-            status: opts.sendNow || opts.deliveryMode === "local-timer" ? "sent" : "scheduled",
+            status:
+              opts.sendNow || opts.deliveryMode === "local-timer" || scheduleOutcome === "sent"
+                ? "sent"
+                : "scheduled",
             to: opts.to,
             subject: opts.subject,
             sendAt: opts.sendAtRaw,
@@ -1017,10 +1301,16 @@ async function main() {
       process.exitCode = 2;
     }
 
-    if (opts.keepOpen) {
+    if (opts.keepOpen && !opts.manualHandoff) {
       await page.waitForTimeout(300000);
     }
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
+    if (failure && opts.keepOpen && !opts.headless) {
+      await page.waitForTimeout(300000).catch(() => null);
+    }
     await context.close().catch(() => {});
     await browser.close().catch(() => {});
   }
